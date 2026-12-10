@@ -136,8 +136,9 @@ async function suite(c: Client, label: string) {
   check("bad input returns clear errors", bad.every((b) => b.error && b.text.length > 20 && !b.text.startsWith("Unexpected")), bad.map((b) => b.text.slice(0, 60)).join(" | "));
 }
 
-const built = process.argv.includes("--dist");
-const cmd = built ? ["node", "dist/index.js"] : ["npx", "tsx", "src/index.ts"];
+// --dist tests the build, --cmd "<command>" tests any install (e.g. --cmd "npx -y fluid-mcp-server")
+const custom = process.argv.indexOf("--cmd");
+const cmd = custom > 0 ? process.argv[custom + 1]!.split(" ") : process.argv.includes("--dist") ? ["node", "dist/index.js"] : ["npx", "tsx", "src/index.ts"];
 
 const stdio = new Client({ name: "smoke", version: "1" });
 await stdio.connect(new StdioClientTransport({ command: cmd[0]!, args: cmd.slice(1), env, stderr: "ignore" }));
