@@ -48,12 +48,13 @@ npx -y fluid-mcp-server --http 3000
 | Tool | What it answers |
 |---|---|
 | `fluid_deployments` | Where is Fluid live and what does each chain offer? |
-| `fluid_overview` | How big is Fluid: supplied, borrowed, market size per chain |
+| `fluid_overview` | Fluid's TVL per chain, with how much of it is borrowed and how much is idle |
+| `fluid_liquidity` | The Liquidity Layer per token: supplied, borrowed, utilization, base rates |
 | `fluid_lending_markets` | Lending APRs, size and available liquidity, by asset or chain |
 | `fluid_smart_lending` | Pairs that earn lending yield plus trading fees |
 | `fluid_vaults` | Borrow markets by collateral, debt or chain: rates, LTV, liquidity |
 | `fluid_vault` | One vault in full |
-| `fluid_dex_pools` | DEX pools, fees and tradable liquidity |
+| `fluid_dex_pools` | DEX pools, fees and tradable liquidity (EVM and Solana) |
 | `fluid_best_rates` | Best place to lend or borrow an asset across all deployments |
 | `fluid_asset` | Everything Fluid offers for one token |
 | `fluid_positions` | A wallet's positions with LTV, health factor and liquidation price |
@@ -65,8 +66,15 @@ npx -y fluid-mcp-server --http 3000
 
 Rates are annual percentages. Amounts are whole tokens (`"1000.5"`), never base units. Chains accept keys, ids and common names (`8453`, `bsc`, `jupiter`).
 
+### How TVL is counted
+
+`fluid_overview` reads Fluid's own TVL endpoint. TVL is everything supplied to the Liquidity Layer on every deployment, including both Solana markets (main and Ethena) and Fluid Lite. Borrowed is the part of TVL that is lent out, so it is never added on top. Trackers that net out borrows show the smaller `availableUsd` figure.
+
+Solana runs two separate markets. Rows from the Ethena market carry `solanaMarket: "ethena"`. Vault ids repeat across the two, so reference Ethena vaults by address.
+
 ### Things to ask
 
+- What is Fluid's TVL, and how is it split by chain?
 - Where does USDC earn the most on Fluid right now?
 - What can I borrow against wstETH, and at what LTV?
 - Show the positions of `0x...` and how close they are to liquidation.

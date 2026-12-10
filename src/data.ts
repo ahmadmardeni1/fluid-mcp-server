@@ -8,6 +8,10 @@ import { getJson } from "./http.js";
 const env = process.env;
 export const API = env.FLUID_API_URL ?? "https://api.fluid.instadapp.io";
 export const SUI_API = env.FLUID_SUI_API_URL ?? "https://api.sui.fluid.io";
+export const SOLANA_API = env.FLUID_SOLANA_API_URL ?? "https://api.solana.fluid.io";
+/** Solana runs two separate markets, each with its own liquidity layer. */
+export const SOLANA_MARKETS = ["main", "ethena"] as const;
+export type SolanaMarket = (typeof SOLANA_MARKETS)[number];
 export const JUP_API = env.JUPITER_API_URL ?? (env.JUPITER_API_KEY ? "https://api.jup.ag" : "https://lite-api.jup.ag");
 export const jupHeaders: Record<string, string> = env.JUPITER_API_KEY ? { "x-api-key": env.JUPITER_API_KEY } : {};
 
@@ -43,6 +47,8 @@ export interface LendingMarket {
   withdrawableNow: Amount;
   /** market also takes the chain's native coin directly */
   acceptsNative?: boolean;
+  /** Solana only: which market this belongs to */
+  solanaMarket?: SolanaMarket;
 }
 
 export type VaultKind = "normal" | "smart collateral" | "smart debt" | "smart collateral + smart debt";
@@ -88,6 +94,8 @@ export interface Vault {
   oracle?: string;
   /** DEX pools behind the smart side(s) */
   dex?: { collateral?: string; debt?: string };
+  /** Solana only: which market this belongs to. Vault ids repeat across markets, addresses do not. */
+  solanaMarket?: SolanaMarket;
   /** untouched upstream numbers needed for position maths */
   raw: { oraclePrice: string; supplyPerShare?: [number, number]; borrowPerShare?: [number, number] };
 }
@@ -185,12 +193,33 @@ function lendingFrom(d: Deployment, t: any): LendingMarket {
   };
 }
 
+/**
+ * Solana data for one market. Fluid's own API first; the Jupiter Lend API serves the same
+ * lending and vault data and is the fallback.
+ */
+async function solana(market: SolanaMarket, what: "lending/tokens" | "borrowing/vaults" | "dexes" | "liquidity/tokens"): Promise<any[]> {
+  try {
+    return list(await getJson(`${SOLANA_API}/v1/${market}/${what}`));
+  } catch (e) {
+    const jup = what === "lending/tokens" ? "earn/tokens" : what === "borrowing/vaults" ? "borrow/vaults" : null;
+    if (!jup) throw e;
+    return list(await getJson(`${JUP_API}/lend/v1/${jup}?market=${market}`, { headers: jupHeaders }));
+  }
+}
+
+/** Both Solana markets, each row tagged with its market. One market failing does not hide the other. */
+async function solanaAll<T extends { solanaMarket?: SolanaMarket }>(what: Parameters<typeof solana>[1], map: (raw: any) => T): Promise<T[]> {
+  const got = await Promise.allSettled(SOLANA_MARKETS.map((m) => solana(m, what)));
+  if (got[0]!.status === "rejected") throw got[0]!.reason;
+  return got.flatMap((r, i) => (r.status === "fulfilled" ? r.value.map((x) => ({ ...map(x), solanaMarket: SOLANA_MARKETS[i]! })) : []));
+}
+
 export async function lendingMarkets(d: Deployment): Promise<LendingMarket[]> {
-  const raw =
-    d.kind === "evm" ? list(await getJson(`${API}/v2/lending/${d.chainId}/tokens`))
-    : d.kind === "solana" ? list(await getJson(`${JUP_API}/lend/v1/earn/tokens`, { headers: jupHeaders }))
-    : list(await getJson(`${SUI_API}/v1/lending/tokens`));
-  return raw.map((t) => lendingFrom(d, t)).sort((a, b) => b.supplied.usd - a.supplied.usd);
+  const out =
+    d.kind === "evm" ? list(await getJson(`${API}/v2/lending/${d.chainId}/tokens`)).map((t) => lendingFrom(d, t))
+    : d.kind === "solana" ? await solanaAll("lending/tokens", (t) => lendingFrom(d, t))
+    : list(await getJson(`${SUI_API}/v1/lending/tokens`)).map((t) => lendingFrom(d, t));
+  return out.sort((a, b) => b.supplied.usd - a.supplied.usd);
 }
 
 /* ------------------------------- vaults ------------------------------ */
@@ -312,11 +341,11 @@ function simpleVault(d: Deployment, v: any): Vault {
 }
 
 export async function vaults(d: Deployment): Promise<Vault[]> {
-  const raw =
-    d.kind === "evm" ? list(await getJson(`${API}/v2/${d.chainId}/vaults`))
-    : d.kind === "solana" ? list(await getJson(`${JUP_API}/lend/v1/borrow/vaults`, { headers: jupHeaders }))
-    : list(await getJson(`${SUI_API}/v1/borrowing/vaults`));
-  return raw.map((v) => (d.kind === "evm" ? evmVault(d, v) : simpleVault(d, v))).sort((a, b) => b.totalCollateralUsd - a.totalCollateralUsd);
+  const out =
+    d.kind === "evm" ? list(await getJson(`${API}/v2/${d.chainId}/vaults`)).map((v) => evmVault(d, v))
+    : d.kind === "solana" ? await solanaAll("borrowing/vaults", (v) => simpleVault(d, v))
+    : list(await getJson(`${SUI_API}/v1/borrowing/vaults`)).map((v) => simpleVault(d, v));
+  return out.sort((a, b) => b.totalCollateralUsd - a.totalCollateralUsd);
 }
 
 export const vaultFromRaw = (d: Deployment, v: any): Vault => (d.kind === "evm" ? evmVault(d, v) : simpleVault(d, v));
@@ -324,13 +353,15 @@ export const vaultFromRaw = (d: Deployment, v: any): Vault => (d.kind === "evm" 
 /* --------------------------- DEX, smart lending -------------------------- */
 
 export async function dexPools(d: Deployment): Promise<DexPool[]> {
-  if (d.kind !== "evm") return [];
-  const raw = list(await getJson(`${API}/v2/${d.chainId}/dexes`));
+  if (d.kind === "sui") return [];
+  const raw = d.kind === "solana" ? await solana("main", "dexes") : list(await getJson(`${API}/v2/${d.chainId}/dexes`));
+  // EVM reserves are in token units; the Solana DEX keeps every reserve at 9 decimals
+  const res = (r: unknown, t: Token) => amount(r, d.kind === "solana" ? { ...t, decimals: 9 } : t);
   return raw
     .map((p): DexPool => {
       const t0 = tok(p.token0), t1 = tok(p.token1);
-      const collateral = p.collateral?.isSmartCollateralEnabled ? [amount(p.collateral.token0RealReserves, t0), amount(p.collateral.token1RealReserves, t1)] : [];
-      const debt = p.debt?.isSmartDebtEnabled ? [amount(p.debt.token0RealReserves, t0), amount(p.debt.token1RealReserves, t1)] : [];
+      const collateral = p.collateral?.isSmartCollateralEnabled ? [res(p.collateral.token0RealReserves, t0), res(p.collateral.token1RealReserves, t1)] : [];
+      const debt = p.debt?.isSmartDebtEnabled ? [res(p.debt.token0RealReserves, t0), res(p.debt.token1RealReserves, t1)] : [];
       return {
         chain: d.key,
         id: Number(p.id),
@@ -374,6 +405,80 @@ export async function smartLending(d: Deployment): Promise<SmartLending[]> {
       };
     })
     .sort((a, b) => b.suppliedUsd - a.suppliedUsd);
+}
+
+/* --------------------------- liquidity layer, TVL --------------------------- */
+
+export interface LiquidityToken {
+  chain: string;
+  solanaMarket?: SolanaMarket;
+  token: string;
+  address: string;
+  priceUsd: number;
+  supplied: Amount;
+  borrowed: Amount;
+  /** share of the supply that is lent out, % */
+  utilization: number;
+  supplyApr: number;
+  borrowApr: number;
+}
+
+/** What the Liquidity Layer holds per token: everything supplied and borrowed by every protocol on top of it. */
+export async function liquidityTokens(d: Deployment): Promise<LiquidityToken[]> {
+  const from = (t: any): LiquidityToken => {
+    const k = tok(t);
+    const supplied = amount(t.totalSupply, k), borrowed = amount(t.totalBorrow, k);
+    return { chain: d.key, token: k.symbol, address: k.address, priceUsd: k.priceUsd, supplied, borrowed, utilization: supplied.usd > 0 ? round((borrowed.usd / supplied.usd) * 100, 2) : 0, supplyApr: pct(t.supplyRate), borrowApr: pct(t.borrowRate) };
+  };
+  const out =
+    d.kind === "evm" ? list(await getJson(`${API}/v2/liquidity/${d.chainId}/tokens`)).map(from)
+    : d.kind === "solana" ? await solanaAll("liquidity/tokens", from)
+    : list(await getJson(`${SUI_API}/v1/liquidity/tokens`)).map(from);
+  return out.sort((a, b) => b.supplied.usd - a.supplied.usd);
+}
+
+export interface TvlRow {
+  chain: string;
+  /** everything supplied: lent out or idle */
+  tvlUsd: number;
+  /** the part of it that is lent out */
+  borrowedUsd: number;
+  availableUsd: number;
+  /** Ethereum: Fluid Lite vaults, included in tvlUsd */
+  liteUsd?: number;
+  /** Solana: split by market */
+  markets?: { market: string; tvlUsd: number; borrowedUsd: number }[];
+}
+
+/**
+ * Fluid's TVL from Fluid's own TVL endpoint: total supplied to the Liquidity Layer on every
+ * deployment, plus Lite. Borrowed is a part of that number, not added on top.
+ */
+export async function tvl(): Promise<{ tvlUsd: number; borrowedUsd: number; availableUsd: number; byDeployment: TvlRow[]; updatedAt?: string; source: string }> {
+  const n = (v: unknown) => Math.round(Number(v ?? 0));
+  try {
+    const t = await getJson<any>(`${API}/tvl`);
+    const evm = t.networks.evm.protocols, lite = new Map<string, any>((evm.lite?.chains ?? []).map((c: any) => [String(c.chainId), c]));
+    const rows: TvlRow[] = (evm.fluid?.chains ?? []).map((c: any) => {
+      const key = DEPLOYMENTS.find((x) => String(x.chainId) === String(c.chainId))?.key ?? `chain ${c.chainId}`;
+      const l = lite.get(String(c.chainId));
+      return { chain: key, tvlUsd: n(c.tvlUsd) + n(l?.tvlUsd), borrowedUsd: n(c.borrowUsd) + n(l?.borrowUsd), availableUsd: n(c.availableUsd) + n(l?.availableUsd), ...(l ? { liteUsd: n(l.tvlUsd) } : {}) };
+    });
+    const sol = t.networks.solana, sui = t.networks.sui;
+    if (sol) rows.push({ chain: "solana", tvlUsd: n(sol.totalTvlUsd), borrowedUsd: n(sol.totalBorrowUsd), availableUsd: n(sol.totalAvailableUsd), markets: (sol.markets ?? []).map((m: any) => ({ market: m.market, tvlUsd: n(m.tvlUsd), borrowedUsd: n(m.borrowUsd) })) });
+    if (sui) rows.push({ chain: "sui", tvlUsd: n(sui.totalTvlUsd), borrowedUsd: n(sui.totalBorrowUsd), availableUsd: n(sui.totalAvailableUsd) });
+    return { tvlUsd: n(t.totalTvlUsd), borrowedUsd: n(t.totalBorrowUsd), availableUsd: n(t.totalAvailableUsd), byDeployment: rows.sort((a, b) => b.tvlUsd - a.tvlUsd), updatedAt: t.updatedAt, source: "Fluid TVL API (api.fluid.instadapp.io/tvl)" };
+  } catch {
+    // same numbers rebuilt from the Liquidity Layer of each deployment; Lite is not in there
+    const g = await across(DEPLOYMENTS, liquidityTokens);
+    const rows: TvlRow[] = DEPLOYMENTS.filter((d) => !g.unavailable.some((u) => u.chain === d.key)).map((d) => {
+      const mine = g.items.filter((x) => x.chain === d.key);
+      const s = mine.reduce((a, x) => a + x.supplied.usd, 0), b = mine.reduce((a, x) => a + x.borrowed.usd, 0);
+      return { chain: d.key, tvlUsd: n(s), borrowedUsd: n(b), availableUsd: n(s - b) };
+    });
+    const s = rows.reduce((a, r) => a + r.tvlUsd, 0), b = rows.reduce((a, r) => a + r.borrowedUsd, 0);
+    return { tvlUsd: s, borrowedUsd: b, availableUsd: s - b, byDeployment: rows.sort((a, b2) => b2.tvlUsd - a.tvlUsd), source: `Liquidity Layer totals per deployment. Fluid Lite is not included${g.unavailable.length ? `, and ${g.unavailable.map((u) => u.chain).join(", ")} could not be read` : ""}.` };
+  }
 }
 
 /* ---------------------- across deployments, fault tolerant ---------------------- */

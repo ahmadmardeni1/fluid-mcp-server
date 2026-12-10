@@ -35,7 +35,7 @@ async function call(c: Client, name: string, args: Record<string, unknown> = {})
 async function suite(c: Client, label: string) {
   console.log(`\n${label}`);
   const tools = (await c.listTools()).tools;
-  check("15 tools listed", tools.length === 15, String(tools.length));
+  check("16 tools listed", tools.length === 16, String(tools.length));
   check("every tool has a description and schema", tools.every((t) => t.description && t.inputSchema));
 
   const dep = await call(c, "fluid_deployments");
@@ -44,7 +44,24 @@ async function suite(c: Client, label: string) {
   check("every deployment has lending markets", dep.data.deployments.every((d: any) => d.lendingMarkets > 0), JSON.stringify(dep.data.deployments.map((d: any) => [d.chain, d.lendingMarkets])));
 
   const ov = await call(c, "fluid_overview");
-  check("overview totals add up", ov.data.total.marketSizeUsd === ov.data.total.suppliedUsd + ov.data.total.borrowedUsd && ov.data.total.suppliedUsd > 1e8, JSON.stringify(ov.data.total));
+  const ref: any = await fetch("https://api.fluid.instadapp.io/tvl").then((r) => r.json());
+  const T = ov.data.total;
+  check("TVL equals Fluid's own TVL figure", Math.abs(T.tvlUsd / Number(ref.totalTvlUsd) - 1) < 0.01 && Math.abs(T.borrowedUsd / Number(ref.totalBorrowUsd) - 1) < 0.01, `${T.tvlUsd} vs ${ref.totalTvlUsd}`);
+  check("TVL = borrowed + available, borrowed not added on top", Math.abs(T.tvlUsd - T.borrowedUsd - T.availableUsd) < 5 && T.borrowedUsd < T.tvlUsd, JSON.stringify(T));
+  check("deployment rows sum to the total", Math.abs(ov.data.byDeployment.reduce((s: number, r: any) => s + r.tvlUsd, 0) / T.tvlUsd - 1) < 0.001);
+  const solRow = ov.data.byDeployment.find((r: any) => r.chain === "solana"), ethRow = ov.data.byDeployment.find((r: any) => r.chain === "ethereum");
+  check("TVL includes the Solana Ethena market and Fluid Lite", solRow.markets.some((m: any) => m.market === "ethena" && m.tvlUsd > 0) && ethRow.liteUsd > 0, JSON.stringify([solRow.markets, ethRow.liteUsd]));
+  const liq = await call(c, "fluid_liquidity", { limit: 200 });
+  const liqSum = liq.data.total.suppliedUsd, noLite = T.tvlUsd - (ethRow.liteUsd ?? 0);
+  check("Liquidity Layer tokens add up to TVL without Lite", Math.abs(liqSum / noLite - 1) < 0.02, `${liqSum} vs ${noLite}`);
+  const eth2 = await call(c, "fluid_vaults", { chain: "solana", collateral: "USDe" });
+  check("Solana Ethena vaults listed and labelled", eth2.data.vaults.length > 0 && eth2.data.vaults.every((v: any) => v.solanaMarket === "ethena"));
+  const clash = await call(c, "fluid_vault", { chain: "solana", vault: "5" });
+  check("a vault id that exists in both Solana markets asks for the address", clash.error && /address/.test(clash.text), clash.text.slice(0, 120));
+  const solPools = await call(c, "fluid_dex_pools", { chain: "solana" });
+  check("Solana DEX pools listed", solPools.data.count > 0 && solPools.data.pools[0].liquidityUsd > 1000 && solPools.data.pools[0].liquidityUsd < 1e9, JSON.stringify(solPools.data.pools[0]));
+  const ePy = await call(c, "fluid_build_lend", { chain: "solana", asset: "PYUSD", amount: "1", from: "C699VSgiCEuw8gcRTPveBrctaAa5CgZiKjAxLgyXutUW" });
+  check("solana Ethena market: lend builds", !ePy.error && /Ethena/.test(ePy.data.summary) && ePy.data.transaction.length > 200, ePy.text.slice(0, 160));
 
   const lend = await call(c, "fluid_lending_markets", { asset: "USDC" });
   const eth = lend.data.markets.find((m: any) => m.chain === "ethereum");
@@ -155,7 +172,7 @@ try {
   console.log("\nhttp");
   const http = new Client({ name: "smoke-http", version: "1" });
   await http.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)));
-  check("http: tools listed", (await http.listTools()).tools.length === 15);
+  check("http: tools listed", (await http.listTools()).tools.length === 16);
   const r = await call(http, "fluid_best_rates", { asset: "ETH", side: "lend" });
   check("http: tool call works", !r.error && r.data.lend.length > 0);
   await http.close();

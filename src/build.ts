@@ -155,7 +155,9 @@ class Tx {
 
 async function lendingMarket(d: Deployment, asset: string): Promise<LendingMarket> {
   const all = await lendingMarkets(d);
-  const m = all.find((x) => x.market.toLowerCase() === asset.toLowerCase()) ?? all.find((x) => tokenMatches(x.asset, asset));
+  // by market address, else by asset; where Solana lists an asset in both markets the main one wins
+  const hits = all.filter((x) => tokenMatches(x.asset, asset));
+  const m = all.find((x) => x.market.toLowerCase() === asset.toLowerCase()) ?? hits.find((x) => (x.solanaMarket ?? "main") === "main") ?? hits[0];
   if (!m) throw new UserError(`No lending market for "${asset}" on ${d.name}. Available: ${all.map((x) => x.asset.symbol).join(", ")}.`);
   return m;
 }
@@ -168,9 +170,9 @@ const wantsNative = (m: LendingMarket, asset: string) => {
 
 /* ------------------------------- Solana ------------------------------- */
 
-async function solanaTx(path: string, body: Record<string, unknown>, summary: string, from: string) {
+async function solanaTx(path: string, body: Record<string, unknown>, summary: string, from: string, market: string = "main") {
   if (!isSolanaAddress(from)) throw new UserError("from must be a Solana wallet address.");
-  const r = await postJson<{ transaction: string; nftId?: number }>(`${JUP_API}/lend/v1/${path}`, body, jupHeaders);
+  const r = await postJson<{ transaction: string; nftId?: number }>(`${JUP_API}/lend/v1/${path}?market=${market}`, body, jupHeaders);
   return {
     chain: "solana",
     summary,
@@ -193,7 +195,7 @@ export async function buildLend(a: { chain: string; asset: string; amount: strin
   noSui(d0);
   const m = await lendingMarket(d0, a.asset);
   const raw = parse(a.amount, m.asset, "amount");
-  if (d0.kind === "solana") return solanaTx("earn/deposit", { asset: m.asset.address, amount: raw.toString(), signer: a.from }, `Lend ${fmt(raw, m.asset)} on Jupiter Lend at ${m.apr.total}% APR`, a.from);
+  if (d0.kind === "solana") return solanaTx("earn/deposit", { asset: m.asset.address, amount: raw.toString(), signer: a.from }, `Lend ${fmt(raw, m.asset)} on Jupiter Lend${m.solanaMarket === "ethena" ? " (Ethena market)" : ""} at ${m.apr.total}% APR`, a.from, m.solanaMarket);
 
   const d = evm(a.chain);
   const from = addr(a.from, "from"), receiver = a.receiver ? addr(a.receiver, "receiver") : from;
@@ -218,7 +220,7 @@ export async function buildWithdraw(a: { chain: string; asset: string; amount: s
   if (d0.kind === "solana") {
     if (max) throw new UserError('On Solana pass the amount to withdraw; read the balance with fluid_positions first.');
     const raw = parse(a.amount, m.asset, "amount");
-    return solanaTx("earn/withdraw", { asset: m.asset.address, amount: raw.toString(), signer: a.from }, `Withdraw ${fmt(raw, m.asset)} from Jupiter Lend`, a.from);
+    return solanaTx("earn/withdraw", { asset: m.asset.address, amount: raw.toString(), signer: a.from }, `Withdraw ${fmt(raw, m.asset)} from Jupiter Lend`, a.from, m.solanaMarket);
   }
   const d = evm(a.chain);
   const from = addr(a.from, "from"), receiver = a.receiver ? addr(a.receiver, "receiver") : from;
@@ -249,9 +251,13 @@ export async function buildWithdraw(a: { chain: string; asset: string; amount: s
 export async function findVault(d: Deployment, q: string): Promise<Vault> {
   const all = await vaults(d);
   const s = q.trim().toLowerCase();
-  const v = all.find((x) => x.address.toLowerCase() === s) ?? (/^\d+$/.test(s) ? all.find((x) => x.id === Number(s)) : undefined);
-  if (!v) throw new UserError(`No vault "${q}" on ${d.name}. Pass a vault id or address from fluid_vaults.`);
-  return v;
+  const byAddress = all.find((x) => x.address.toLowerCase() === s);
+  if (byAddress) return byAddress;
+  const byId = /^\d+$/.test(s) ? all.filter((x) => x.id === Number(s)) : [];
+  // Solana's two markets number their vaults separately
+  if (byId.length > 1) throw new UserError(`${d.name} has ${byId.length} vaults with id ${s}: ${byId.map((x) => `${x.pair} (${x.solanaMarket} market, ${x.address})`).join("; ")}. Pass the address instead.`);
+  if (!byId[0]) throw new UserError(`No vault "${q}" on ${d.name}. Pass a vault id or address from fluid_vaults.`);
+  return byId[0];
 }
 
 export async function buildVaultOperate(a: { chain: string; vault: string; position_id?: string; deposit?: string; withdraw?: string; borrow?: string; repay?: string; from: string; receiver?: string }) {
@@ -278,7 +284,7 @@ export async function buildVaultOperate(a: { chain: string; vault: string; posit
   if (d0.kind === "solana") {
     const colAmount = a.deposit ? depositRaw.toString() : isMax(a.withdraw) ? MIN_I128 : a.withdraw ? (-withdrawRaw).toString() : "0";
     const debtAmount = a.borrow ? borrowRaw.toString() : isMax(a.repay) ? MIN_I128 : a.repay ? (-repayRaw).toString() : "0";
-    return solanaTx("borrow/operate", { vaultId: v.id, positionId: isNew ? 0 : Number(a.position_id), signer: a.from, colAmount, debtAmount }, summary, a.from);
+    return solanaTx("borrow/operate", { vaultId: v.id, positionId: isNew ? 0 : Number(a.position_id), signer: a.from, colAmount, debtAmount }, summary, a.from, v.solanaMarket);
   }
 
   const d = evm(a.chain);

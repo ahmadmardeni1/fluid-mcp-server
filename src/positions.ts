@@ -1,6 +1,6 @@
 /** What a wallet holds on Fluid: lending, smart lending and vault (borrow) positions, with risk numbers. */
 import { DEPLOYMENTS, UserError, isEvmAddress, isSolanaAddress, isSuiAddress, type Deployment } from "./chains.js";
-import { API, JUP_API, SUI_API, amount, human, jupHeaders, lendingMarkets, pct, round, tok, vaultFromRaw, vaults, type Amount, type Vault } from "./data.js";
+import { API, JUP_API, SOLANA_MARKETS, SUI_API, amount, human, jupHeaders, lendingMarkets, pct, round, tok, vaultFromRaw, vaults, type Amount, type SolanaMarket, type Vault } from "./data.js";
 import { getJson } from "./http.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -15,6 +15,7 @@ export interface LendingPosition {
   apr: number;
   /** same asset sitting idle in the wallet */
   walletBalance?: Amount;
+  solanaMarket?: SolanaMarket;
 }
 
 export interface SmartLendingPosition {
@@ -29,7 +30,7 @@ export interface VaultPosition {
   chain: string;
   /** NFT id (EVM, Solana) or position object id (Sui): pass it to the build tools */
   positionId: string;
-  vault: { id: number; address: string; pair: string; kind: string };
+  vault: { id: number; address: string; pair: string; kind: string; solanaMarket?: SolanaMarket };
   collateral: Amount[];
   debt: Amount[];
   collateralUsd: number;
@@ -77,7 +78,7 @@ export function vaultPosition(d: Deployment, v: Vault, positionId: string, suppl
   return {
     chain: d.key,
     positionId,
-    vault: { id: v.id, address: v.address, pair: v.pair, kind: v.kind },
+    vault: { id: v.id, address: v.address, pair: v.pair, kind: v.kind, ...(v.solanaMarket && v.solanaMarket !== "main" ? { solanaMarket: v.solanaMarket } : {}) },
     collateral,
     debt,
     collateralUsd: round(collateral.reduce((x, a) => x + a.usd, 0), 2),
@@ -128,17 +129,25 @@ async function evmPositions(d: Deployment, user: string) {
 }
 
 async function solanaPositions(d: Deployment, user: string) {
-  const [lend, borrow] = await Promise.all([
-    getJson<any>(`${JUP_API}/lend/v1/earn/positions?users=${user}`, { ...FRESH, headers: jupHeaders }),
-    getJson<any>(`${JUP_API}/lend/v1/borrow/positions?users=${user}`, { ...FRESH, headers: jupHeaders }),
-  ]);
-  return {
-    lending: list(lend).map((p) => lendingPos(d, p)).filter(Boolean) as LendingPosition[],
-    smartLending: [] as SmartLendingPosition[],
-    borrowing: list(borrow)
-      .filter((n) => BigInt(n.supply ?? "0") > 0n || BigInt(n.borrow ?? "0") > 0n)
-      .map((n) => vaultPosition(d, vaultFromRaw(d, n.vault), String(n.id), n.supply, n.borrow, !!n.isLiquidated)),
-  };
+  const lending: LendingPosition[] = [], borrowing: VaultPosition[] = [];
+  await Promise.all(
+    SOLANA_MARKETS.map(async (market) => {
+      const q = `users=${user}&market=${market}`, opts = { ...FRESH, headers: jupHeaders };
+      const get = (path: string) => getJson<any>(`${JUP_API}/lend/v1/${path}?${q}`, opts);
+      // the main market must answer; a second market being down should not hide it
+      const [lend, borrow] = await Promise.all(market === "main" ? [get("earn/positions"), get("borrow/positions")] : [get("earn/positions").catch(() => []), get("borrow/positions").catch(() => [])]);
+      const tag = market === "main" ? {} : { solanaMarket: market };
+      for (const p of list(lend)) {
+        const lp = lendingPos(d, p);
+        if (lp) lending.push({ ...lp, ...tag });
+      }
+      for (const n of list(borrow)) {
+        if (BigInt(n.supply ?? "0") === 0n && BigInt(n.borrow ?? "0") === 0n) continue;
+        borrowing.push(vaultPosition(d, { ...vaultFromRaw(d, n.vault), solanaMarket: market }, String(n.id), n.supply, n.borrow, !!n.isLiquidated));
+      }
+    }),
+  );
+  return { lending, smartLending: [] as SmartLendingPosition[], borrowing };
 }
 
 async function suiPositions(d: Deployment, user: string) {

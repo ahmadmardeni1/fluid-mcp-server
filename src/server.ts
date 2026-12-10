@@ -2,11 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { buildLend, buildSwap, buildVaultOperate, buildWithdraw, findVault } from "./build.js";
 import { DEPLOYMENTS, DEPLOYMENT_KEYS, UserError, deployment, deployments, evm } from "./chains.js";
-import { across, dexPools, lendingMarkets, round, smartLending, tokenMatches, vaults, type LendingMarket, type Vault } from "./data.js";
+import { across, dexPools, lendingMarkets, liquidityTokens, round, smartLending, tokenMatches, tvl, vaults, type LendingMarket, type Vault } from "./data.js";
 import { UpstreamError } from "./http.js";
 import { evmPosition, positionsOf } from "./positions.js";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 
 const CHAINS = DEPLOYMENT_KEYS.join(", ");
 const chainOpt = z.string().optional().describe(`Deployment to read: ${CHAINS}. Chain ids and names like "bsc" or "jupiter" work too. Leave out for all of them.`);
@@ -31,8 +31,10 @@ const usd = (n: number) => round(n, 0);
 const sum = <T>(a: T[], f: (x: T) => number) => a.reduce((s, x) => s + f(x), 0);
 const flag = <T>(u: T[]) => (u.length ? { unavailable: u } : {});
 
+const ethena = (x: { solanaMarket?: string }) => (x.solanaMarket === "ethena" ? { solanaMarket: "ethena" } : {});
 const lendRow = (m: LendingMarket) => ({
   chain: m.chain,
+  ...ethena(m),
   asset: m.asset.symbol,
   apr: m.apr.total,
   ...(m.apr.rewards > 0 ? { baseApr: m.apr.base, rewardsApr: m.apr.rewards } : {}),
@@ -44,6 +46,7 @@ const lendRow = (m: LendingMarket) => ({
 const rewardNote = (v: Vault) => (v.rewards.length ? { rewards: v.rewards.map((r) => `${r.side} +${r.apr}% in ${r.token}${r.source ? ` (${r.source})` : ""}`) } : {});
 const vaultRow = (v: Vault) => ({
   chain: v.chain,
+  ...ethena(v),
   id: v.id,
   pair: v.pair,
   ...(v.kind !== "normal" ? { kind: v.kind } : {}),
@@ -67,6 +70,8 @@ export function createServer(): McpServer {
         `Deployments: ${DEPLOYMENTS.map((d) => d.key + (d.note ? ` (${d.note.toLowerCase()})` : "")).join(", ")}.`,
         "All rates are annual percentages. Amounts are in whole tokens, never base units.",
         "Start with fluid_best_rates or fluid_lending_markets / fluid_vaults to find a market, fluid_positions for a wallet.",
+        "For TVL use fluid_overview: TVL is everything supplied, and borrowed is a part of it, never added on top.",
+        "Solana has two markets, main and Ethena; rows from the Ethena market say so, and its vaults are best referenced by address.",
         "fluid_build_* tools return unsigned transactions for the user's own wallet. Nothing is signed or sent by this server.",
       ].join(" "),
     },
@@ -93,6 +98,7 @@ export function createServer(): McpServer {
               vaults: val(v).length,
               dexPools: val(p).length,
               lendableAssets: [...new Set(val(l).map((m) => m.asset.symbol))],
+              ...(d.kind === "solana" ? { markets: ["main", "ethena"] } : {}),
               transactions: d.kind === "evm" ? "lend, withdraw, vault, swap" : d.kind === "solana" ? "lend, withdraw, vault" : "read only",
               ...([l, v, p].some((r) => r.status === "rejected") ? { warning: "Some data for this deployment is unavailable right now." } : {}),
             };
@@ -104,34 +110,44 @@ export function createServer(): McpServer {
   server.registerTool(
     "fluid_overview",
     {
-      title: "Fluid size by deployment",
-      description: "Total supplied, borrowed and market size (supplied + borrowed) in USD, per deployment and overall. Supplied = lending markets + vault collateral + smart lending.",
+      title: "Fluid TVL by deployment",
+      description: "Fluid's TVL from Fluid's own TVL endpoint: everything supplied across all deployments (both Solana markets and Fluid Lite included), with how much of it is borrowed and how much is idle, per deployment. Borrowed is part of TVL, not added to it.",
       inputSchema: { chain: chainOpt },
       annotations: READ,
     },
     ({ chain }) =>
       run(async () => {
-        const rows = await Promise.all(
-          deployments(chain).map(async (d) => {
-            const [l, v, s] = await Promise.allSettled([lendingMarkets(d), vaults(d), smartLending(d)]);
-            const val = <T>(r: PromiseSettledResult<T[]>) => (r.status === "fulfilled" ? r.value : []);
-            const lent = sum(val(l), (m) => m.supplied.usd), col = sum(val(v), (x) => x.totalCollateralUsd), debt = sum(val(v), (x) => x.totalDebtUsd), sl = sum(val(s), (x) => x.suppliedUsd);
-            return {
-              chain: d.key,
-              lendingSuppliedUsd: usd(lent),
-              vaultCollateralUsd: usd(col),
-              smartLendingUsd: usd(sl),
-              suppliedUsd: usd(lent + col + sl),
-              borrowedUsd: usd(debt),
-              marketSizeUsd: usd(lent + col + sl + debt),
-              ...([l, v, s].some((r) => r.status === "rejected") ? { warning: "Partly unavailable, totals are understated." } : {}),
-            };
-          }),
-        );
+        const t = await tvl();
+        const only = chain ? deployments(chain).map((d) => d.key) : null;
+        const rows = t.byDeployment.filter((r) => !only || only.includes(r.chain)).map((r) => ({ ...r, utilizationPct: r.tvlUsd ? round((r.borrowedUsd / r.tvlUsd) * 100, 1) : 0 }));
+        const total = only ? { tvlUsd: sum(rows, (r) => r.tvlUsd), borrowedUsd: sum(rows, (r) => r.borrowedUsd), availableUsd: sum(rows, (r) => r.availableUsd) } : { tvlUsd: t.tvlUsd, borrowedUsd: t.borrowedUsd, availableUsd: t.availableUsd };
         return {
-          total: { suppliedUsd: sum(rows, (r) => r.suppliedUsd), borrowedUsd: sum(rows, (r) => r.borrowedUsd), marketSizeUsd: sum(rows, (r) => r.suppliedUsd) + sum(rows, (r) => r.borrowedUsd) },
-          byDeployment: rows.sort((a, b) => b.marketSizeUsd - a.marketSizeUsd),
-          note: "Market size counts supplied + borrowed. Trackers that report TVL net of borrows show a smaller number.",
+          total: { ...total, utilizationPct: total.tvlUsd ? round((total.borrowedUsd / total.tvlUsd) * 100, 1) : 0 },
+          byDeployment: rows,
+          definition: "tvlUsd = total supplied (borrowed + available). Trackers that net out borrows, like DefiLlama's default TVL, show availableUsd.",
+          source: t.source,
+          ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "fluid_liquidity",
+    {
+      title: "Liquidity Layer by token",
+      description: "What the Liquidity Layer holds per token: total supplied and borrowed by every protocol on top of it (lending, vaults, DEX), utilization, and the base supply and borrow rates. This is the level TVL is counted at.",
+      inputSchema: { chain: chainOpt, token: z.string().optional().describe('Token symbol or address, e.g. "USDC".'), limit: limitOpt },
+      annotations: READ,
+    },
+    ({ chain, token, limit }) =>
+      run(async () => {
+        const g = await across(deployments(chain), liquidityTokens);
+        const rows = g.items.filter((t) => !token || tokenMatches({ symbol: t.token, address: t.address, decimals: 0, priceUsd: 0 }, token)).sort((a, b) => b.supplied.usd - a.supplied.usd);
+        return {
+          count: rows.length,
+          total: { suppliedUsd: usd(sum(rows, (r) => r.supplied.usd)), borrowedUsd: usd(sum(rows, (r) => r.borrowed.usd)) },
+          tokens: rows.slice(0, limit ?? 25).map((t) => ({ chain: t.chain, ...ethena(t), token: t.token, suppliedUsd: usd(t.supplied.usd), borrowedUsd: usd(t.borrowed.usd), utilizationPct: t.utilization, supplyApr: t.supplyApr, borrowApr: t.borrowApr, supplied: t.supplied.amount, borrowed: t.borrowed.amount, address: t.address })),
+          ...flag(g.unavailable),
         };
       }),
   );
@@ -235,13 +251,13 @@ export function createServer(): McpServer {
     "fluid_dex_pools",
     {
       title: "DEX pools",
-      description: "Fluid DEX pools on EVM deployments: pair, fee, tradable liquidity, and whether the pool runs on smart collateral, smart debt or both.",
+      description: "Fluid DEX pools on EVM deployments and Solana (Jupiter Lend AMM): pair, fee, tradable liquidity, and whether the pool runs on smart collateral, smart debt or both.",
       inputSchema: { chain: chainOpt, token: z.string().optional().describe("Only pools containing this token."), limit: limitOpt },
       annotations: READ,
     },
     ({ chain, token, limit }) =>
       run(async () => {
-        const g = await across(deployments(chain).filter((d) => d.kind === "evm"), dexPools);
+        const g = await across(deployments(chain).filter((d) => d.kind !== "sui"), dexPools);
         const rows = g.items.filter((p) => !token || tokenMatches(p.token0, token) || tokenMatches(p.token1, token));
         return {
           count: rows.length,
